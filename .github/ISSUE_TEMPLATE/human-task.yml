@@ -1,0 +1,15 @@
+name: Human task
+description: A manual step only a human can do (usually created by `factory human-task`)
+labels: ["kind:human-task"]
+body:
+  - type: input
+    id: blocks
+    attributes: { label: Blocks issue, placeholder: "#12" }
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes: { label: Steps }
+    validations: { required: true }
+  - type: textarea
+    id: verify
+    attributes: { label: Verify command, description: "Committed to factory/human-tasks/<n>.sh; run with factory verify <n>" }

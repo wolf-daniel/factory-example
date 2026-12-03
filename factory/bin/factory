@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# factory — deterministic helper for the agent factory. No decisions live here;
+# decisions live in factory/PIPELINE.md. Compatible with macOS bash 3.2.
+set -euo pipefail
+
+die() { echo "factory: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+TOP="$(git rev-parse --show-toplevel 2>/dev/null)" || die "run inside the repo or a worktree"
+MAIN="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+RUNS="$TOP/factory/runs"
+
+slugify() {
+  echo "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40 | sed 's/-$//'
+}
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '; }
+issue_num() { echo "$1" | sed 's/[^0-9].*//'; }
+
+log_event() { # issue event detail
+  mkdir -p "$RUNS"
+  printf '{"ts":"%s","issue":%s,"event":"%s","detail":"%s"}\n' \
+    "$(now)" "$1" "$2" "$(json_escape "${3:-}")" >> "$RUNS/$1.jsonl"
+}
+
+labels_of() { gh issue view "$1" --json labels --jq '.labels[].name'; }
+remove_prefixed() { # issue prefix
+  local l
+  for l in $(labels_of "$1" | grep "^$2" || true); do gh issue edit "$1" --remove-label "$l" >/dev/null; done
+}
+set_status() { remove_prefixed "$1" "status:"; gh issue edit "$1" --add-label "status:$2" >/dev/null; }
+
+approver() {
+  if [ -n "${FACTORY_APPROVER:-}" ]; then echo "$FACTORY_APPROVER"; else gh api user --jq .login; fi
+}
+
+cmd_start() { # issue
+  local n="${1:?usage: factory start <issue>}" title slug id branch wt base
+  need gh
+  title="$(gh issue view "$n" --json title --jq .title)"
+  slug="$(slugify "$title")"; id="$n-$slug"; branch="fx/$id"
+  wt="$(dirname "$MAIN")/$(basename "$MAIN").worktrees/$id"
+  git -C "$MAIN" fetch -q origin 2>/dev/null || true
+  if git -C "$MAIN" rev-parse -q --verify origin/main >/dev/null; then base=origin/main; else base=main; fi
+  if [ -d "$wt" ]; then echo "worktree exists: $wt"; else git -C "$MAIN" worktree add -q -b "$branch" "$wt" "$base"; fi
+  set_status "$n" spec
+  (cd "$wt" && RUNS="$wt/factory/runs" && mkdir -p "$RUNS" && \
+    printf '{"ts":"%s","issue":%s,"event":"start","detail":"%s"}\n' "$(now)" "$n" "$id" >> "$RUNS/$n.jsonl")
+  echo "id=$id"; echo "branch=$branch"; echo "worktree=$wt"
+}
+
+cmd_advance() { # issue status
+  local n="${1:?usage: factory advance <issue> <status>}" s="${2:?status}"
+  case "$s" in backlog|ready|spec|shape|wrap-up|review|pr|done) ;; *) die "unknown status: $s";; esac
+  set_status "$n" "$s"; log_event "$n" advance "$s"; echo "#$n → status:$s"
+}
+
+cmd_gate() { # issue gate brief-file
+  local n="${1:?usage: factory gate <issue> <gate> <brief.md>}" g="${2:?gate}" f="${3:?brief file}"
+  case "$g" in spec|arch|preview|final|merge) ;; *) die "unknown gate: $g";; esac
+  [ -f "$f" ] || die "brief not found: $f"
+  gh issue comment "$n" --body-file "$f" >/dev/null
+  remove_prefixed "$n" "gate:"
+  gh issue edit "$n" --add-label "gate:$g" --add-label needs:human >/dev/null
+  log_event "$n" gate_posted "$g"; echo "#$n gate:$g posted; waiting on human"
+}
+
+cmd_await() { # issue gate [interval] [timeout]
+  local n="${1:?usage: factory await <issue> <gate> [interval_s] [timeout_s]}" g="${2:?gate}"
+  local interval="${3:-60}" timeout="${4:-0}" waited=0 since who body first
+  since="$(grep '"event":"gate_posted"' "$RUNS/$n.jsonl" 2>/dev/null | grep "\"detail\":\"$g\"" | tail -1 | sed 's/.*"ts":"\([^"]*\)".*/\1/')"
+  [ -n "$since" ] || die "no gate_posted event for gate $g on #$n"
+  who="$(approver)"
+  while :; do
+    body="$(gh issue view "$n" --json comments --jq \
+      "[.comments[] | select(.author.login==\"$who\" and .createdAt > \"$since\") | .body | select(test(\"^/(approve|answers|changes)\"))] | last // empty")"
+    if [ -n "$body" ]; then
+      first="$(printf '%s' "$body" | head -1)"
+      gh issue edit "$n" --remove-label needs:human >/dev/null || true
+      printf '%s\n' "$body"
+      case "$first" in
+        /approve*) log_event "$n" gate_answered "$g:approve"; exit 0;;
+        /answers*) log_event "$n" gate_answered "$g:answers"; exit 11;;
+        /changes*) log_event "$n" gate_answered "$g:changes"; exit 10;;
+      esac
+    fi
+    if [ "$timeout" -gt 0 ] && [ "$waited" -ge "$timeout" ]; then echo "timeout"; exit 2; fi
+    sleep "$interval"; waited=$((waited + interval))
+  done
+}
+
+cmd_log() { log_event "${1:?usage: factory log <issue> <event> [detail]}" "${2:?event}" "${3:-}"; }
+
+cmd_status() {
+  if [ -n "${1:-}" ]; then
+    echo "labels: $(labels_of "$1" | tr '\n' ' ')"
+    [ -f "$RUNS/$1.jsonl" ] && tail -8 "$RUNS/$1.jsonl" || true
+  else
+    gh issue list --state open --limit 50 --json number,title,labels --jq \
+      '.[] | "#\(.number)\t\([.labels[].name | select(startswith("status:") or startswith("gate:") or . == "needs:human" or startswith("blocked:"))] | join(","))\t\(.title)"'
+  fi
+}
+
+cmd_preview() { # up|down|url id
+  local action="${1:?usage: factory preview up|down|url <id>}" id="${2:?id}" n compose ip
+  n="$(issue_num "$id")"; [ -n "$n" ] || die "id must start with the issue number"
+  compose="$TOP/infra/compose.preview.yml"
+  [ -f "$compose" ] || die "no $compose yet — build it in Phase 1 (docs/factory/KICKOFF-phase1.md)"
+  export PREVIEW_ID="$n" PORT_BASE=$((20000 + (n % 500) * 10))
+  export WEB_PORT=$PORT_BASE API_PORT=$((PORT_BASE + 1)) DB_PORT=$((PORT_BASE + 2))
+  case "$action" in
+    up)   need docker; docker compose -p "fx-$n" -f "$compose" up -d --build; log_event "$n" preview_up "$PORT_BASE"; cmd_preview url "$id";;
+    down) need docker; docker compose -p "fx-$n" -f "$compose" down -v; log_event "$n" preview_down "";;
+    url)  ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"; echo "http://${ip:-localhost}:$WEB_PORT";;
+    *) die "unknown preview action: $action";;
+  esac
+}
+
+cmd_human_task() { # blocked-issue title verify-cmd
+  local n="${1:?usage: factory human-task <blocked-issue> <title> <verify-cmd>}" title="${2:?title}" verify="${3:?verify command}" url t body
+  body="$(printf '## 🧑 Human task: %s\n\n**Blocks:** #%s\n\n### Steps\n1. (agent: fill in exact steps)\n\n### Done when\n`factory verify <this issue>` passes. It runs:\n```\n%s\n```\n' "$title" "$n" "$verify")"
+  url="$(gh issue create --title "Human task: $title" --label kind:human-task --body "$body")"
+  t="$(basename "$url")"
+  mkdir -p "$TOP/factory/human-tasks"
+  printf '#!/usr/bin/env bash\n# blocks: %s\nset -euo pipefail\n%s\n' "$n" "$verify" > "$TOP/factory/human-tasks/$t.sh"
+  chmod +x "$TOP/factory/human-tasks/$t.sh"
+  gh issue edit "$n" --add-label blocked:human-task >/dev/null
+  log_event "$n" human_task_created "$t"; echo "created #$t ($url); verify script factory/human-tasks/$t.sh"
+}
+
+cmd_verify() { # task-issue
+  local t="${1:?usage: factory verify <task-issue>}" s="$TOP/factory/human-tasks/$1.sh" n
+  [ -x "$s" ] || die "no verify script: $s"
+  n="$(sed -n 's/^# blocks: //p' "$s")"
+  if "$s"; then
+    gh issue close "$t" --comment "✅ verified by \`factory verify\`" >/dev/null
+    gh issue edit "$n" --remove-label blocked:human-task >/dev/null || true
+    log_event "$n" human_task_verified "$t"; echo "verified #$t; unblocked #$n"
+  else
+    log_event "$n" human_task_verify_failed "$t"; die "verification failed for #$t"
+  fi
+}
+
+usage() {
+  cat <<'U'
+factory start <issue>                      branch + worktree + status:spec
+factory advance <issue> <status>           backlog|ready|spec|shape|wrap-up|review|pr|done
+factory gate <issue> <gate> <brief.md>     post brief; gate:spec|arch|preview|final|merge
+factory await <issue> <gate> [int] [tmo]   wait for /approve (0) /changes (10) /answers (11)
+factory log <issue> <event> [detail]       append to factory/runs/<issue>.jsonl
+factory status [issue]                     board view, or one issue's labels + recent events
+factory preview up|down|url <id>           isolated local preview (Phase 1)
+factory human-task <issue> <title> <cmd>   open a blocking human task with a verify script
+factory verify <task-issue>                run verify script; close task; unblock
+U
+}
+
+case "${1:-help}" in
+  start) shift; cmd_start "$@";;
+  advance) shift; cmd_advance "$@";;
+  gate) shift; cmd_gate "$@";;
+  await) shift; cmd_await "$@";;
+  log) shift; cmd_log "$@";;
+  status) shift; cmd_status "$@";;
+  preview) shift; cmd_preview "$@";;
+  human-task) shift; cmd_human_task "$@";;
+  verify) shift; cmd_verify "$@";;
+  help|-h|--help) usage;;
+  *) usage; exit 1;;
+esac

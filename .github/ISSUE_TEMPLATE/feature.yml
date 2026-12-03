@@ -1,0 +1,15 @@
+name: Feature
+description: A product change for the factory to build
+labels: ["kind:feature", "status:backlog"]
+body:
+  - type: textarea
+    id: problem
+    attributes: { label: Problem, description: "Who has what problem today?" }
+    validations: { required: true }
+  - type: textarea
+    id: outcome
+    attributes: { label: Outcome, description: "What is true when this is done? (user-facing)" }
+    validations: { required: true }
+  - type: textarea
+    id: notes
+    attributes: { label: Notes, description: "Constraints, risks, links. Optional." }

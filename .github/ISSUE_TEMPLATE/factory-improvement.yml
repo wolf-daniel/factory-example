@@ -1,0 +1,15 @@
+name: Factory improvement
+description: Change the factory itself (pipeline, skills, templates, tooling)
+labels: ["kind:factory", "status:backlog"]
+body:
+  - type: input
+    id: friction
+    attributes: { label: Friction ledger id, placeholder: "F-003" }
+  - type: textarea
+    id: evidence
+    attributes: { label: Evidence, description: "Retros / runs where it showed up" }
+    validations: { required: true }
+  - type: textarea
+    id: change
+    attributes: { label: Proposed change, description: "Which file/skill, and which metric should improve" }
+    validations: { required: true }
